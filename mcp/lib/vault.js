@@ -760,6 +760,8 @@ export class Vault {
       const removedDocuments = [];
       const hashFor = new Map();
       const conflictsByDoc = new Map();
+      // tabId → the document it was in, for tabs moved to another document
+      const movedFrom = new Map();
 
       const recordConflict = (docId, tab, cur, deleted) => {
         conflicts.push({
@@ -848,6 +850,15 @@ export class Vault {
               hash: localHash,
             });
             finalContentHash = localHash;
+          }
+
+          // Moved to another document: its file moves to that document's folder.
+          // The old file is removed once the new index is written
+          if (cur?.exists && cur.docId !== doc.id) {
+            if (!writes.has(tab.id)) {
+              writes.set(tab.id, { docId: doc.id, content: cur.content, hash: cur.hash, moved: true });
+            }
+            movedFrom.set(tab.id, cur.docId);
           }
 
           if (outTabs.some((candidate) => candidate.id === tab.id)) continue;
@@ -947,7 +958,7 @@ export class Vault {
       for (const [tabId, op] of writes) {
         const file = this.tabPath(op.docId, tabId);
         const prev = current.get(tabId);
-        if (prev?.exists) {
+        if (prev?.exists && !op.moved) {
           await this.#snapshot(op.docId, tabId, prev.content);
         }
         await this.#writeTab(file, op.content);
@@ -981,6 +992,9 @@ export class Vault {
       // then failing to write the index would leave tabs listed without files
       for (const [tabId, op] of deletes) {
         await this.#trashTab(op.docId, tabId, current.get(tabId));
+      }
+      for (const [tabId, docId] of movedFrom) {
+        await this.#removeTabFile(this.tabPath(docId, tabId));
       }
 
       return {

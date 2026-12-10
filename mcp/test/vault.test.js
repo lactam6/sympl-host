@@ -440,6 +440,26 @@ test("a tab whose file has not arrived yet stays, and nothing is written for it"
   assert.equal(index.documents[0].tabs.length, 1);
 });
 
+test("a tab moved to another document keeps its content", async (t) => {
+  const { vault, cleanup } = await makeVault();
+  t.after(cleanup);
+  await vault.createDocument({ title: "A", tabs: [{ title: "t", content: "moved: 1\n" }] });
+  await vault.createDocument({ title: "B", tabs: [{ title: "u", content: "b: 1\n" }] });
+  const loaded = await loadForSave(vault);
+  const a = loaded.state.documents.find((doc) => doc.title === "A");
+  const b = loaded.state.documents.find((doc) => doc.title === "B");
+  const [tab] = a.tabs;
+  b.tabs.push(tab);
+  loaded.state.documents = [b];
+
+  const result = await saveWith(vault, loaded);
+  assert.deepEqual(result.data.removed, []);
+  const { data } = await vault.loadState();
+  const moved = data.state.documents.find((doc) => doc.id === b.id).tabs.find((candidate) => candidate.id === tab.id);
+  assert.equal(moved.content, "moved: 1\n");
+  assert.equal(await fs.access(vault.tabPath(a.id, tab.id)).then(() => true, () => false), false);
+});
+
 test("a listed tab with no file comes back from its trash copy", async (t) => {
   const { vault, root, cleanup } = await makeVault();
   t.after(cleanup);
