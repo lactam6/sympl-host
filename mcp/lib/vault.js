@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { cloudConflictsFor } from "./cloud-conflicts.js";
 import { resolveVaultPath } from "./config.js";
 import { NotesError, assert } from "./errors.js";
 import { validateYaml } from "./yaml.js";
@@ -24,6 +25,9 @@ const IMAGE_EXTENSIONS = {
 const LOCK_TIMEOUT_MS = 5000;
 const LOCK_STALE_MS = 30000;
 const LOCK_RETRY_MS = 30;
+// Starting osascript is slow, so iCloud's conflict versions are looked for at most this often
+const CONFLICT_SCAN_INTERVAL_MS = 10000;
+const CONFLICT_COPY_SUFFIX = "（競合コピー）";
 
 export function now() {
   return Date.now();
@@ -31,6 +35,35 @@ export function now() {
 
 export function hashContent(content) {
   return `sha256:${createHash("sha256").update(content, "utf8").digest("hex")}`;
+}
+
+const EMPTY_CONTENT_HASH = hashContent("");
+
+// The id of a conflict copy made from an iCloud conflict version. Another device
+// (iOS) taking in the same conflict gets the same id, so the copies become one
+// when the index.json files are merged. Same rule as iOS's VaultStore.conflictCopyId
+export function conflictCopyId(tabId, content) {
+  const digest = createHash("sha256").update(`${tabId}\n${content}`, "utf8").digest("hex");
+  return `tab-conflict-${digest.slice(0, 32)}`;
+}
+
+// The structure of index.json: which documents and tabs there are, their order,
+// titles and creation times. Update times and the open document and tabs (each
+// device's own view) are left out
+export function indexStructure(index) {
+  return JSON.stringify({
+    schemaVersion: index?.schemaVersion,
+    documents: (Array.isArray(index?.documents) ? index.documents : []).map((doc) => ({
+      id: doc?.id,
+      title: doc?.title,
+      createdAt: doc?.createdAt,
+      tabs: (Array.isArray(doc?.tabs) ? doc.tabs : []).map((tab) => ({
+        id: tab?.id,
+        title: tab?.title,
+        createdAt: tab?.createdAt,
+      })),
+    })),
+  });
 }
 
 export function createDocId() {
@@ -325,6 +358,37 @@ export class Vault {
     this.historyLimit = Number.isInteger(options.historyLimit)
       ? options.historyLimit
       : 20;
+    // Called with the path whenever index.json or a note file is written or removed.
+    // The native host uses it to tell its own writes from external changes
+    this.onWrite = typeof options.onWrite === "function" ? options.onWrite : null;
+    // Reads iCloud's conflict versions (lib/cloud-conflicts.js). Tests replace it
+    this.cloudConflicts = options.cloudConflicts !== undefined
+      ? options.cloudConflicts
+      : cloudConflictsFor(this.root);
+    this.conflictScanIntervalMs = Number.isFinite(options.conflictScanIntervalMs)
+      ? options.conflictScanIntervalMs
+      : CONFLICT_SCAN_INTERVAL_MS;
+  }
+
+  #conflictScanAt = 0;
+
+  #wrote(file) {
+    try {
+      this.onWrite?.(file);
+    } catch {
+      // catch-ok: a failing listener must not fail the save
+    }
+  }
+
+  async #writeTab(file, content) {
+    await atomicWrite(file, content);
+    this.#wrote(file);
+  }
+
+  async #removeTabFile(file) {
+    await fs.unlink(file).catch(() => {}); // catch-ok: already gone
+    this.#wrote(file);
+    await fs.rmdir(path.dirname(file)).catch(() => {}); // catch-ok: keep it if not empty
   }
 
   get indexPath() {
@@ -389,8 +453,21 @@ export class Vault {
     return normalizeIndex(parsed);
   }
 
+  // A write that leaves the structure as it is (update times from editing text,
+  // switching the open tab) is skipped. index.json is one file every device
+  // writes, and each write can become an iCloud conflict. Update times come from
+  // the files' modification times when reading (#fileTime)
   async writeIndex(index) {
+    const raw = await readIfExists(this.indexPath);
+    if (raw !== null) {
+      try {
+        if (indexStructure(JSON.parse(raw)) === indexStructure(index)) return;
+      } catch {
+        // catch-ok: an unreadable index.json is written again
+      }
+    }
     await atomicWrite(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
+    this.#wrote(this.indexPath);
   }
 
   imageMetadataPath(imageId) {
@@ -564,31 +641,69 @@ export class Vault {
   }
 
   async loadState() {
+    const found = await this.#scanCloudConflicts();
+    let resolved = null;
+    if (found) resolved = await this.withLock(() => this.#mergeCloudConflicts(found));
+    const result = await this.#readState();
+    const recovered = result.data.recovered;
+    if (recovered.length > 0) {
+      // Put the restored content back in its file, so it is not only on screen
+      await this.withLock(async () => {
+        const index = await this.readIndex();
+        for (const doc of result.data.state.documents) {
+          const current = index.documents.find((candidate) => candidate.id === doc.id);
+          for (const tab of doc.tabs) {
+            if (!recovered.includes(tab.id) || !current?.tabs.some((meta) => meta.id === tab.id)) continue;
+            const file = this.tabPath(doc.id, tab.id);
+            if (await readIfExists(file) !== null) continue;
+            await this.#writeTab(file, tab.content);
+            result.data.hashes[tab.id] = hashContent(tab.content);
+          }
+        }
+      });
+    }
+    await this.#resolveCloudConflicts(resolved);
+    return result;
+  }
+
+  async #readState() {
     const index = await this.readIndex();
     const hashes = {};
     const documents = [];
+    const recovered = [];
 
     for (const doc of index.documents) {
       const tabs = [];
       for (const tab of doc.tabs) {
-        const stored = await readIfExists(this.tabPath(doc.id, tab.id));
-        const content = stored ?? "";
+        const file = this.tabPath(doc.id, tab.id);
+        const stored = await readIfExists(file);
+        let content = stored ?? "";
+        if (stored === null) {
+          // Listed but no file: a tab moved to another document was trashed by an
+          // older version (or a save failed halfway). Restore it from the trash copy
+          const candidate = await this.#recoverableContent(tab.id);
+          if (candidate !== null) {
+            content = candidate;
+            recovered.push(tab.id);
+          }
+        }
         tabs.push({
           id: tab.id,
           title: tab.title,
           content,
           createdAt: tab.createdAt,
-          updatedAt: tab.updatedAt,
+          // index.json is not written for text edits, so the file has the latest time
+          updatedAt: Math.max(tab.updatedAt, stored === null ? 0 : await this.#fileTime(file)),
         });
-        // ファイルが欠けている場合は hash を返さない。次の保存で空として書き直す。
-        if (stored !== null) hashes[tab.id] = hashContent(content);
+        // No hash for a missing file
+        if (stored !== null) hashes[tab.id] = hashContent(stored);
       }
       documents.push({
         id: doc.id,
         title: doc.title,
         activeTabId: doc.activeTabId,
         createdAt: doc.createdAt,
-        updatedAt: doc.updatedAt,
+        updatedAt: Math.max(doc.updatedAt, ...tabs.map((tab) => tab.updatedAt)),
         tabs,
       });
     }
@@ -603,12 +718,26 @@ export class Vault {
         hashes,
         baseDocIds: documents.map((doc) => doc.id),
         root: this.root,
+        recovered,
       },
     };
   }
 
-  async saveState({ state, baseHashes = {}, baseDocIds = [] } = {}) {
-    return this.withLock(async () => {
+  async saveState(request = {}) {
+    // The slow look for iCloud conflicts runs before taking the lock; taking them
+    // in (quick) runs inside it, against what is there by then
+    const found = await this.#scanCloudConflicts();
+    let resolved = null;
+    const result = await this.withLock(async () => {
+      if (found) resolved = await this.#mergeCloudConflicts(found);
+      return this.#saveStateLocked(request);
+    });
+    await this.#resolveCloudConflicts(resolved);
+    return result;
+  }
+
+  async #saveStateLocked({ state, baseHashes = {}, baseDocIds = [] } = {}) {
+    {
       const index = await this.readIndex();
       const incoming = normalizeIncomingState(state);
       const current = await this.#loadCurrentTabs(index);
@@ -685,7 +814,27 @@ export class Vault {
               recordConflict(doc.id, tab, cur, false);
               finalContentHash = cur.hash;
             }
+          } else if (cur) {
+            // Listed in index.json but the file is not there: iCloud has not
+            // delivered it yet, or another device is moving it. Not a deletion
+            // (that would drop the tab from the index and strand the file when it
+            // arrives). The tab stays, and
+            // - untouched since the editor read it: write nothing, keep its hash, so
+            //   the next save still has a base and a late file is not overwritten
+            // - no base and empty: write nothing; do not blank out what was not read
+            // - edited, or no base with content (a restored copy): write it
+            if (baseHash && localHash === baseHash) {
+              finalContentHash = baseHash;
+            } else if (baseHash || localHash !== EMPTY_CONTENT_HASH) {
+              writes.set(tab.id, {
+                docId: doc.id,
+                content: tab.content,
+                hash: localHash,
+              });
+              finalContentHash = localHash;
+            }
           } else if (baseHash) {
+            // No longer in the index (deleted by the MCP server or another device)
             if (localHash === baseHash) {
               removed.push(tab.id);
               continue;
@@ -767,6 +916,8 @@ export class Vault {
         const keptTabs = [];
 
         for (const meta of currentDoc.tabs) {
+          // Moved into a document the editor sent
+          if (incomingTabIds.has(meta.id)) continue;
           if (wasBaseDoc && Object.prototype.hasOwnProperty.call(base, meta.id)) {
             deletes.set(meta.id, { docId: currentDoc.id });
             removed.push(meta.id);
@@ -799,22 +950,15 @@ export class Vault {
         if (prev?.exists) {
           await this.#snapshot(op.docId, tabId, prev.content);
         }
-        await atomicWrite(file, op.content);
-      }
-
-      for (const [tabId, op] of deletes) {
-        await this.#trashTab(op.docId, tabId, current.get(tabId));
+        await this.#writeTab(file, op.content);
       }
 
       for (const doc of finalDocs) {
         for (const tab of doc.tabs) {
           if (hashFor.has(tab.id)) continue;
-          const file = this.tabPath(doc.id, tab.id);
-          try {
-            hashFor.set(tab.id, hashContent(await fs.readFile(file, "utf8")));
-          } catch {
-            hashFor.set(tab.id, hashContent(""));
-          }
+          // A missing file gets no hash (see the missing-file case above)
+          const content = await readIfExists(this.tabPath(doc.id, tab.id));
+          if (content !== null) hashFor.set(tab.id, hashContent(content));
         }
       }
 
@@ -833,6 +977,12 @@ export class Vault {
       };
       await this.writeIndex(nextIndex);
 
+      // Files leave only after the new index is written. Removing them first and
+      // then failing to write the index would leave tabs listed without files
+      for (const [tabId, op] of deletes) {
+        await this.#trashTab(op.docId, tabId, current.get(tabId));
+      }
+
       return {
         ok: true,
         data: {
@@ -845,7 +995,7 @@ export class Vault {
           activeDocumentId,
         },
       };
-    });
+    }
   }
 
   async importState(state) {
@@ -871,7 +1021,7 @@ export class Vault {
           },
         ];
         for (const tab of tabs) {
-          await atomicWrite(this.tabPath(doc.id, tab.id), tab.content);
+          await this.#writeTab(this.tabPath(doc.id, tab.id), tab.content);
         }
         documents.push({
           id: doc.id,
@@ -897,12 +1047,12 @@ export class Vault {
         },
       });
 
-      return this.loadState();
+      return this.#readState();
     });
   }
 
   async listDocuments({ query = "", limit = 100 } = {}) {
-    const index = await this.readIndex();
+    const index = await this.#withFileTimes(await this.readIndex());
     const needle = String(query || "").trim().toLowerCase();
     const documents = [...index.documents]
       .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -924,7 +1074,7 @@ export class Vault {
 
   async getDocument(documentId) {
     assert(isSafeId(documentId), "INVALID_ARGUMENT", "documentId が不正です");
-    const index = await this.readIndex();
+    const index = await this.#withFileTimes(await this.readIndex());
     const doc = index.documents.find((candidate) => candidate.id === documentId);
     assert(doc, "NOT_FOUND", `ドキュメントが見つかりません: ${documentId}`);
 
@@ -963,7 +1113,9 @@ export class Vault {
 
   async readTab(tabId, { offset = 0, limit = 2000 } = {}) {
     const { doc, tab } = await this.#findTab(tabId);
-    const content = (await readIfExists(this.tabPath(doc.id, tab.id))) ?? "";
+    const file = this.tabPath(doc.id, tab.id);
+    const content = (await readIfExists(file)) ?? "";
+    const updatedAt = Math.max(tab.updatedAt, await this.#fileTime(file));
     const lines = content.split("\n");
     const start = Math.max(0, Math.floor(Number(offset) || 0));
     const max = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 2000)));
@@ -979,7 +1131,7 @@ export class Vault {
         title: tab.title,
         content: slice.join("\n"),
         hash: hashContent(content),
-        updatedAt: tab.updatedAt,
+        updatedAt,
         totalLines: lines.length,
         offset: start,
         limit: end - start,
@@ -1015,7 +1167,7 @@ export class Vault {
           "TOO_LARGE",
           "ノート全体が大きすぎます"
         );
-        await atomicWrite(this.tabPath(docId, tabId), content);
+        await this.#writeTab(this.tabPath(docId, tabId), content);
         metaTabs.push({
           id: tabId,
           title: cleanTitle(input.title, `タブ ${i + 1}`),
@@ -1089,6 +1241,7 @@ export class Vault {
 
       for (const tab of doc.tabs) {
         await fs.unlink(this.tabPath(doc.id, tab.id)).catch(() => {});
+        this.#wrote(this.tabPath(doc.id, tab.id));
       }
       await fs.rmdir(this.docDir(doc.id)).catch(() => {});
 
@@ -1130,7 +1283,7 @@ export class Vault {
         createdAt: timestamp,
         updatedAt: timestamp,
       };
-      await atomicWrite(this.tabPath(doc.id, tab.id), content);
+      await this.#writeTab(this.tabPath(doc.id, tab.id), content);
 
       const at = Number.isFinite(position)
         ? Math.max(0, Math.min(doc.tabs.length, Math.floor(position)))
@@ -1253,7 +1406,7 @@ export class Vault {
       }
 
       await this.#snapshot(doc.id, tab.id, before);
-      await atomicWrite(file, next);
+      await this.#writeTab(file, next);
 
       const timestamp = now();
       tab.updatedAt = timestamp;
@@ -1391,6 +1544,280 @@ export class Vault {
     return { ok: true, data: validateYaml(content) };
   }
 
+  /* ---------- Update times, restoring, and iCloud conflicts ---------- */
+
+  // A file's modification time (ms), 0 when it is missing. index.json is not
+  // written for text edits, so the time of the latest edit is on the file
+  async #fileTime(file) {
+    try {
+      return Math.floor((await fs.stat(file)).mtimeMs);
+    } catch {
+      return 0; // catch-ok: a missing file adds no time
+    }
+  }
+
+  // The index with each tab's and document's update time raised to its files' times
+  async #withFileTimes(index) {
+    const documents = [];
+    for (const doc of index.documents) {
+      const tabs = [];
+      for (const tab of doc.tabs) {
+        const time = await this.#fileTime(this.tabPath(doc.id, tab.id));
+        tabs.push({ ...tab, updatedAt: Math.max(tab.updatedAt, time) });
+      }
+      documents.push({ ...doc, tabs, updatedAt: Math.max(doc.updatedAt, ...tabs.map((tab) => tab.updatedAt)) });
+    }
+    return { ...index, documents };
+  }
+
+  // The content to restore for a listed tab without a file: the latest copy, if
+  // that is a trash copy (the content when it was removed). A .history copy is
+  // the content before an overwrite, one version old; restoring it for a file
+  // iCloud has not delivered yet would write the old version back on the next save
+  async #recoverableContent(tabId) {
+    const candidates = [];
+    const historyDir = path.join(this.historyDir, tabId);
+    for (const name of await fs.readdir(historyDir).catch(() => [])) { // catch-ok: no history
+      candidates.push({ name, file: path.join(historyDir, name), fromTrash: false });
+    }
+    const suffix = `-tab-${tabId}.yaml`;
+    for (const name of await fs.readdir(this.trashDir).catch(() => [])) { // catch-ok: no trash yet
+      if (name.endsWith(suffix)) candidates.push({ name, file: path.join(this.trashDir, name), fromTrash: true });
+    }
+    // Names start with an ISO time, so descending string order is newest first
+    candidates.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+    for (const { file, fromTrash } of candidates) {
+      const content = await readIfExists(file);
+      if (content !== null) return fromTrash && content ? content : null;
+    }
+    return null;
+  }
+
+  // The contents this tab had before (its .history copies)
+  async #historyContents(tabId) {
+    const dir = path.join(this.historyDir, tabId);
+    const contents = new Set();
+    for (const name of await fs.readdir(dir).catch(() => [])) { // catch-ok: no history
+      const content = await readIfExists(path.join(dir, name));
+      if (content !== null) contents.add(content);
+    }
+    return contents;
+  }
+
+  // Tabs and documents with a copy in the trash: <time>-tab-<tabId>.yaml, and
+  // <time>-doc-<docId>.json (which lists its tabs)
+  async #trashedIds() {
+    const tabs = new Set();
+    const docs = new Set();
+    for (const name of await fs.readdir(this.trashDir).catch(() => [])) { // catch-ok: no trash yet
+      const base = name.replace(/\.[^.]+$/, "");
+      const tabAt = base.indexOf("-tab-");
+      if (tabAt >= 0) {
+        tabs.add(base.slice(tabAt + 5));
+        continue;
+      }
+      const docAt = base.indexOf("-doc-");
+      if (docAt < 0) continue;
+      docs.add(base.slice(docAt + 5));
+      try {
+        const data = JSON.parse(await fs.readFile(path.join(this.trashDir, name), "utf8"));
+        for (const tab of data?.document?.tabs ?? []) {
+          if (typeof tab?.id === "string") tabs.add(tab.id);
+        }
+      } catch {
+        // catch-ok: the document id alone is enough
+      }
+    }
+    return { tabs, docs };
+  }
+
+  /**
+   * Outside the lock: ask iCloud for conflict versions of index.json and the tab
+   * files (slow: starts osascript). At most once per conflictScanIntervalMs.
+   * Returns { versions: { [file]: [{ id, content }] }, titles: { [file]: tab title } },
+   * or null when there is nothing. The titles name a copy whose tab is deleted
+   * before the versions are taken in.
+   */
+  async #scanCloudConflicts() {
+    if (!this.cloudConflicts) return null;
+    if (this.#conflictScanAt && Date.now() - this.#conflictScanAt < this.conflictScanIntervalMs) return null;
+    this.#conflictScanAt = Date.now();
+    try {
+      const index = await this.readIndex();
+      const files = [this.indexPath];
+      const titles = {};
+      for (const doc of index.documents) {
+        for (const tab of doc.tabs) {
+          const file = this.tabPath(doc.id, tab.id);
+          if (!(await fs.access(file).then(() => true, () => false))) continue;
+          files.push(file);
+          titles[file] = tab.title;
+        }
+      }
+      const versions = await this.cloudConflicts.list(files);
+      return versions && Object.keys(versions).length > 0 ? { versions, titles } : null;
+    } catch {
+      return null; // catch-ok: taking in conflicts is a help; the next scan tries again
+    }
+  }
+
+  /**
+   * Inside the lock: take in the versions scan found, against the index and files
+   * as they are now. Returns the version ids to mark resolved ({ [file]: [id] }).
+   * - index.json: tabs and documents only in a losing version come back
+   *   (#mergeIndexVersions)
+   * - a tab file: a version with content the tab never had becomes a
+   *   "（競合コピー）" tab right after it. Content equal to the file now, or to
+   *   one of the tab's earlier contents (.history), is old and adds nothing
+   */
+  async #mergeCloudConflicts({ versions: found, titles }) {
+    const resolved = {};
+    try {
+      let index = await this.readIndex();
+      let changed = false;
+      const trashed = await this.#trashedIds();
+
+      const indexIds = [];
+      const versions = [];
+      for (const version of found[this.indexPath] ?? []) {
+        if (version.content === null) continue;
+        indexIds.push(version.id);
+        try {
+          versions.push({ id: version.id, index: normalizeIndex(JSON.parse(version.content)) });
+        } catch {
+          // catch-ok: an unreadable version is resolved without taking it in
+        }
+      }
+      if (indexIds.length > 0) {
+        const merged = await this.#mergeIndexVersions(index, versions, trashed);
+        if (merged.changed) {
+          index = merged.index;
+          changed = true;
+        }
+        const done = indexIds.filter((id) => !merged.pending.has(id));
+        if (done.length > 0) resolved[this.indexPath] = done;
+      }
+
+      for (const [file, list] of Object.entries(found)) {
+        if (file === this.indexPath) continue;
+        const parts = path.relative(this.docsDir, file).split(path.sep);
+        if (parts.length !== 2 || !parts[1].endsWith(".yaml")) continue;
+        const [docId, name] = parts;
+        const tabId = name.slice(0, -".yaml".length);
+        if (!isSafeId(docId) || !isSafeId(tabId)) continue;
+        const current = await readIfExists(file);
+        const earlier = await this.#historyContents(tabId);
+        const holder = index.documents.find((doc) => doc.tabs.some((tab) => tab.id === tabId));
+        const original = holder?.tabs.find((tab) => tab.id === tabId);
+
+        for (const version of list) {
+          if (version.content === null) continue;
+          (resolved[file] ??= []).push(version.id);
+          if (version.content === current || earlier.has(version.content)) continue;
+          const id = conflictCopyId(tabId, version.content);
+          // Already taken in (here or by another device), or a copy that was deleted
+          if (trashed.tabs.has(id)) continue;
+          if (index.documents.some((doc) => doc.tabs.some((tab) => tab.id === id))) continue;
+
+          // The tab may have been deleted meanwhile; keep the version anyway, in
+          // its document or, if that is gone too, a document of its own
+          let target = holder ?? index.documents.find((doc) => doc.id === docId);
+          const stamp = now();
+          const copy = {
+            id,
+            title: cleanTitle(`${original?.title ?? titles[file] ?? ""}${CONFLICT_COPY_SUFFIX}`, CONFLICT_COPY_SUFFIX),
+            createdAt: stamp,
+            updatedAt: stamp,
+          };
+          if (!target) {
+            target = {
+              id: createDocId(),
+              title: CONFLICT_COPY_SUFFIX,
+              activeTabId: id,
+              createdAt: stamp,
+              updatedAt: stamp,
+              tabs: [],
+            };
+            index.documents.unshift(target);
+          }
+          await this.#writeTab(this.tabPath(target.id, id), version.content);
+          const at = target.tabs.findIndex((tab) => tab.id === tabId);
+          target.tabs.splice(at >= 0 ? at + 1 : target.tabs.length, 0, copy);
+          target.updatedAt = stamp;
+          changed = true;
+        }
+      }
+
+      if (changed) await this.writeIndex(index);
+    } catch {
+      // catch-ok: nothing is marked resolved, so the next scan takes them in again;
+      // copies get the same id, so none is made twice
+      return null;
+    }
+    return resolved;
+  }
+
+  // After the lock: mark what was taken in as resolved (slow: osascript)
+  async #resolveCloudConflicts(resolved) {
+    if (!resolved || Object.keys(resolved).length === 0) return;
+    try {
+      await this.cloudConflicts.resolve(resolved);
+    } catch {
+      // catch-ok: left unresolved, the next scan finds them and they add nothing new
+    }
+  }
+
+  /**
+   * Add to current the tabs and documents found only in losing index.json
+   * versions, when their files exist. Same rules as iOS's VaultStore.mergedIndex:
+   * - tabs and documents in the current version keep their titles and place
+   * - anything with a copy in the trash (it was deleted) does not come back
+   * - the version's order is kept: each goes after the item before it there
+   * versions: [{ id, index }]. pending holds the ids of versions with a tab whose
+   * file has not arrived yet; they stay unresolved and are taken in later
+   */
+  async #mergeIndexVersions(current, versions, trashed) {
+    const pending = new Set();
+    const merged = structuredClone(current);
+    let changed = false;
+    const known = new Set(merged.documents.flatMap((doc) => doc.tabs.map((tab) => tab.id)));
+    const insertAfterAnchor = (list, versionList, position, item) => {
+      const anchor = versionList.slice(0, position).reverse()
+        .find((previous) => list.some((entry) => entry.id === previous.id));
+      const at = anchor ? list.findIndex((entry) => entry.id === anchor.id) + 1 : (position === 0 ? 0 : list.length);
+      list.splice(at, 0, item);
+    };
+
+    for (const { id: versionId, index: version } of versions) {
+      for (const [versionPosition, versionDoc] of version.documents.entries()) {
+        if (trashed.docs.has(versionDoc.id)) continue;
+        const candidates = [];
+        for (const tab of versionDoc.tabs) {
+          if (known.has(tab.id) || trashed.tabs.has(tab.id)) continue;
+          const file = this.tabPath(versionDoc.id, tab.id);
+          if (await fs.access(file).then(() => true, () => false)) candidates.push(tab);
+          else pending.add(versionId);
+        }
+        if (candidates.length === 0) continue;
+
+        const doc = merged.documents.find((candidate) => candidate.id === versionDoc.id);
+        if (doc) {
+          for (const meta of candidates) {
+            const order = versionDoc.tabs.findIndex((tab) => tab.id === meta.id);
+            insertAfterAnchor(doc.tabs, versionDoc.tabs, order, { ...meta });
+          }
+        } else {
+          const entry = { ...structuredClone(versionDoc), tabs: candidates.map((tab) => ({ ...tab })) };
+          if (!entry.tabs.some((tab) => tab.id === entry.activeTabId)) entry.activeTabId = entry.tabs[0].id;
+          insertAfterAnchor(merged.documents, version.documents, versionPosition, entry);
+        }
+        for (const meta of candidates) known.add(meta.id);
+        changed = true;
+      }
+    }
+    return { index: merged, changed, pending };
+  }
+
   async #snapshot(docId, tabId, content) {
     const dir = path.join(this.historyDir, tabId);
     await fs.mkdir(dir, { recursive: true });
@@ -1417,8 +1844,7 @@ export class Vault {
       path.join(this.trashDir, `${stamp}-tab-${tabId}.yaml`),
       content
     );
-    await fs.unlink(file).catch(() => {});
-    await fs.rmdir(this.docDir(docId)).catch(() => {});
+    await this.#removeTabFile(file);
   }
 }
 

@@ -1,15 +1,27 @@
 import fs from "node:fs";
-import fsp from "node:fs/promises";
-import path from "node:path";
 
 import { asNotesError } from "./errors.js";
 import { describeLocation, setLocation } from "./location.js";
 import { Vault } from "./vault.js";
+import { acknowledge, collectEntries, entryKey, sameEntries } from "./vault-signature.js";
 import { VERSION } from "./version.js";
 
 const HOST_VERSION = VERSION;
 const MAX_CHUNK_BYTES = 600_000;
 const DEBUG = Boolean(process.env.SYMPL_DEBUG || process.env.YAML_NOTES_DEBUG);
+
+// Files this host wrote or removed. rememberOwnWrite marks them known
+const ownWrites = new Set();
+
+function openVault(root) {
+  const opened = new Vault(root, {
+    onWrite(file) {
+      const key = entryKey(opened, file);
+      if (key) ownWrites.add(key);
+    },
+  });
+  return opened;
+}
 
 // 保存先の切り替え（setLocation）で入れ替える
 let vault = null;
@@ -18,7 +30,7 @@ let indexWatcher = null;
 let pollTimer = null;
 let watchTimer = null;
 let suppressUntil = 0;
-let lastSignature = "";
+let knownEntries = new Map();
 let pendingNotify = false;
 
 function debug(...args) {
@@ -69,43 +81,16 @@ function respond(id, data) {
   send({ id, ok: true, data });
 }
 
-function signatureOfEntries(entries) {
-  return entries
-    .map(([file, stat]) => `${file}:${stat.mtimeMs}:${stat.size}`)
-    .sort()
-    .join("|");
-}
-
-async function collectSignature() {
-  const entries = [];
-  try {
-    const indexStat = await fsp.stat(vault.indexPath);
-    entries.push(["index", indexStat]);
-  } catch {
-    // Vault がまだない
-  }
-  try {
-    for (const docId of await fsp.readdir(vault.docsDir)) {
-      const dir = path.join(vault.docsDir, docId);
-      const stat = await fsp.stat(dir).catch(() => null);
-      if (!stat?.isDirectory()) continue;
-      for (const name of await fsp.readdir(dir)) {
-        if (!name.endsWith(".yaml")) continue;
-        const fileStat = await fsp.stat(path.join(dir, name)).catch(() => null);
-        if (fileStat) entries.push([`${docId}/${name}`, fileStat]);
-      }
-    }
-  } catch {
-    // まだない
-  }
-  return signatureOfEntries(entries);
-}
-
-// 自分で書いた直後の状態を「既知」にしておく。そうしないと抑止が明けたあと、
-// 自分の保存を外部の変更としてエディタへ送り返し、編集中の内容を読み込み直させてしまう
+// Mark the files we wrote as known. Otherwise, once the suppression ends, our own
+// save is sent back to the editor as an external change and makes it reload what
+// is being edited. Only our own files: a change that arrived from another device
+// (iOS over iCloud) or the MCP server during the save stays, and is reported when
+// the suppression ends
 async function rememberOwnWrite() {
+  const keys = [...ownWrites];
+  ownWrites.clear();
   if (!watcher && !pollTimer) return;
-  lastSignature = await collectSignature();
+  knownEntries = acknowledge(knownEntries, await collectEntries(vault), keys);
 }
 
 function notifyChanged() {
@@ -116,17 +101,17 @@ function notifyChanged() {
   // 捨てないように、抑止が終わってからもう一度確認する。
   const delay = Math.max(0, suppressUntil - Date.now()) + 250;
   watchTimer = setTimeout(() => {
-    void collectSignature().then((signature) => {
+    void collectEntries(vault).then((entries) => {
       if (Date.now() < suppressUntil) {
         notifyChanged();
         return;
       }
       if (!pendingNotify) return;
-      if (signature === lastSignature) {
+      if (sameEntries(entries, knownEntries)) {
         pendingNotify = false;
         return;
       }
-      lastSignature = signature;
+      knownEntries = entries;
       pendingNotify = false;
       send({ event: "changed", at: Date.now() });
     });
@@ -135,12 +120,12 @@ function notifyChanged() {
 
 async function startPolling() {
   if (pollTimer) return;
-  lastSignature = await collectSignature();
+  knownEntries = await collectEntries(vault);
   pollTimer = setInterval(() => {
-    void collectSignature().then((signature) => {
-      if (signature === lastSignature) return;
+    void collectEntries(vault).then((entries) => {
+      if (sameEntries(entries, knownEntries)) return;
       if (Date.now() < suppressUntil) return;
-      lastSignature = signature;
+      knownEntries = entries;
       send({ event: "changed", at: Date.now() });
     });
   }, 1500);
@@ -159,7 +144,7 @@ async function startWatching() {
     return;
   }
 
-  lastSignature = await collectSignature();
+  knownEntries = await collectEntries(vault);
 
   try {
     watcher = fs.watch(
@@ -228,7 +213,11 @@ async function handleMessage(message) {
         return;
 
       case "load": {
+        // A load can write too (taking in iCloud conflict versions). That content
+        // is in the reply, so it is not reported again as an external change
+        suppressUntil = Date.now() + 1200;
         const result = await vault.loadState();
+        await rememberOwnWrite();
         respond(id, result.data);
         return;
       }
@@ -306,7 +295,7 @@ async function handleMessage(message) {
           // 古い保存先の変更通知を止めて、新しい保存先を見張り直す
           const watching = Boolean(watcher || pollTimer);
           stopWatching();
-          vault = new Vault(info.root);
+          vault = openVault(info.root);
           if (watching) await startWatching();
         }
         respond(id, info);
@@ -322,6 +311,8 @@ async function handleMessage(message) {
     }
   } catch (error) {
     debug("error", op, error);
+    // The writes of a failed save are ours too; do not keep them until the next success
+    if (ownWrites.size > 0) await rememberOwnWrite().catch(() => {}); // catch-ok: the error being reported matters more
     sendError(id, error);
   }
 }
@@ -331,7 +322,7 @@ async function handleMessage(message) {
  * Chrome は 1 つ目の引数に呼び出し元の拡張の origin を渡す。
  */
 export function runNativeHost() {
-  vault = new Vault();
+  vault = openVault();
   let input = Buffer.alloc(0);
 
   process.stdin.on("data", (chunk) => {
