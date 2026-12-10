@@ -1,8 +1,8 @@
 /*
  * A Vault that follows config.json: every property access resolves the vault
- * path again, so when the editor switches the 保存先, a running MCP server
- * uses the new folder from its next call without a restart. Reading
- * config.json is one small file read per call.
+ * path again, so when the editor switches the 保存先 (save location), a
+ * running MCP server uses the new folder from its next call without a
+ * restart. Reading config.json is one small file read per call.
  */
 import path from "node:path";
 

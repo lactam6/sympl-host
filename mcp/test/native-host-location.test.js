@@ -95,7 +95,7 @@ test("the host reports and switches its vault folder", { timeout: 30000 }, async
   const config = JSON.parse(await fs.readFile(path.join(configDir, "config.json"), "utf8"));
   assert.equal(config.vaultPath, second);
 
-  // 元の保存先にはノートが残っているので、確認なしでは戻れない
+  // The original location still has notes, so switching back without confirmation is not allowed
   const back = await request("setLocation", { base: "documents", rootName: "Sympl" });
   assert.equal(back.ok, false);
   assert.equal(back.error.code, "CONFLICT");

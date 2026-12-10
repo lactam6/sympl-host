@@ -126,7 +126,7 @@ function stableNodePath() {
     try {
       if (fs.statSync(candidate).isFile()) return candidate;
     } catch {
-      // 次の候補へ
+      // Try the next candidate
     }
   }
   return process.execPath;
@@ -249,7 +249,7 @@ function main() {
     description: "Sympl native messaging host",
     path: wrapper,
     type: "stdio",
-    // 既に登録してある拡張（開発版とストア版など）も、引き続き Vault を使えるように残す
+    // Keep already-registered extensions (dev and store builds, etc.) so they can keep using the Vault
     allowed_origins: mergeOrigins(
       readAllowedOrigins(manifestPath),
       `chrome-extension://${extensionId}/`

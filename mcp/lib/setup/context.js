@@ -1,5 +1,5 @@
-// setup が触る PC の情報（OS・ホーム・環境変数・コマンドの実行）をまとめる。
-// テストでは home や PATH を一時フォルダに差し替えて、本物の設定に触らずに動かす。
+// Collects the machine information setup touches (OS, home, environment variables, command execution).
+// In tests, home and PATH are swapped for a temp folder so nothing real is touched.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,26 +18,26 @@ export function createContext(overrides = {}) {
         spawnSync(command, args, {
           encoding: "utf8",
           env,
-          // Windows の claude は claude.cmd なので shell 経由で探させる
+          // On Windows, claude is claude.cmd, so let it be found through the shell
           shell: (overrides.platform ?? process.platform) === "win32",
           ...options,
         })),
   };
 }
 
-/** setup が本体と登録ファイルを置くフォルダ。SYMPL_HOST_HOME で変えられる。 */
+/** The folder where setup puts the program and registration files. Can be changed with SYMPL_HOST_HOME. */
 export function installDir(ctx) {
   return ctx.env.SYMPL_HOST_HOME
     ? path.resolve(ctx.env.SYMPL_HOST_HOME)
     : path.join(ctx.home, ".sympl-host");
 }
 
-/** XDG_CONFIG_HOME か ~/.config。opencode は macOS でもここを使う。 */
+/** XDG_CONFIG_HOME or ~/.config. opencode uses this even on macOS. */
 export function xdgConfigHome(ctx) {
   return ctx.env.XDG_CONFIG_HOME || path.join(ctx.home, ".config");
 }
 
-/** PATH の中のコマンドの場所。なければ ""。 */
+/** The location of a command in PATH. "" if not found. */
 export function which(name, ctx) {
   const dirs = (ctx.env.PATH || ctx.env.Path || "").split(ctx.platform === "win32" ? ";" : ":");
   const exts =
@@ -52,7 +52,7 @@ export function which(name, ctx) {
         const stat = fs.statSync(candidate);
         if (stat.isFile()) return candidate;
       } catch {
-        // 次の候補へ
+        // catch-ok: not there, try the next candidate
       }
     }
   }
@@ -73,7 +73,7 @@ export function readJsonFile(file) {
   return text.trim() ? JSON.parse(text) : {};
 }
 
-/** 一時ファイルに書いてから置き換える（途中で止まっても壊れた JSON を残さない）。 */
+/** Write to a temp file, then replace (so an interrupted write leaves no broken JSON). */
 export function writeFileAtomic(file, text, mode) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.tmp-${process.pid}`;

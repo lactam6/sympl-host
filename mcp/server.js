@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 中身は lib/server-main.js。AI に登録済みの設定がこのファイルを呼ぶので残す
+// The implementation is in lib/server-main.js. Keep this file because configs already registered with AI call it
 import { runServer } from "./lib/server-main.js";
 
 await runServer();

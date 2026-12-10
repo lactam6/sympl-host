@@ -116,7 +116,7 @@ export async function hasNotes(root) {
     const index = JSON.parse(await fsp.readFile(path.join(root, "index.json"), "utf8"));
     if (Array.isArray(index?.documents) && index.documents.length > 0) return true;
   } catch {
-    // no index, or not readable: look at docs/
+    // catch-ok: index.json is missing or unreadable; fall back to docs/
   }
   try {
     const entries = await fsp.readdir(path.join(root, "docs"));
@@ -141,7 +141,11 @@ export async function setLocation(request, options) {
   const current = path.resolve(resolveVaultPath(options));
   if (target === current) return describeLocation(target, options);
 
-  const stat = await fsp.stat(target).catch(() => null);
+  // Create it if missing. If it cannot be read (permissions, etc.), do not treat it as missing; fail as is
+  const stat = await fsp.stat(target).catch((error) => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
   if (stat && !stat.isDirectory()) {
     throw invalid("そのパスはフォルダではありません。");
   }

@@ -1,6 +1,6 @@
-// スキル（YAML ノートの書き方・資料の取り込み方）を AI のスキルのフォルダへ写す。
-// 写したフォルダには印のファイルを置き、次の setup では印のあるものだけを入れ替える。
-// 利用者が自分で置いた同じ名前のフォルダ（リンクも）には触らない。
+// Copy skills (how to write YAML notes, how to import material) into AI skill folders.
+// Put a marker file in each copied folder; the next setup replaces only the marked ones.
+// Never touch a same-named folder (or link) the user placed themselves.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -13,7 +13,7 @@ export function skillNames(sourceDir) {
   try {
     return fs
       .readdirSync(sourceDir, { withFileTypes: true })
-      // 開発リポジトリの .opencode/skills には Sympl と関係ないスキルもあるので、名前で絞る
+      // The dev repository's .opencode/skills also has skills unrelated to Sympl, so filter by name
       .filter((e) => e.isDirectory() && e.name.includes("sympl") && exists(path.join(sourceDir, e.name, "SKILL.md")))
       .map((e) => e.name)
       .sort();
@@ -22,7 +22,7 @@ export function skillNames(sourceDir) {
   }
 }
 
-/** スキルを置けるクライアントと、そのフォルダ。 */
+/** Clients that can hold skills, and their folders. */
 export function skillTargets(ctx) {
   const targets = [];
   const claudeDir = path.join(ctx.home, ".claude");
@@ -44,7 +44,7 @@ function ownedBySymplHost(dir) {
   }
 }
 
-/** sourceDir のスキルを skillsDir（~/.sympl-host/skills）へ写す。 */
+/** Copy the skills from sourceDir into skillsDir (~/.sympl-host/skills). */
 export function stageSkills(sourceDir, skillsDir) {
   if (!sourceDir || path.resolve(sourceDir) === path.resolve(skillsDir)) return;
   fs.rmSync(skillsDir, { recursive: true, force: true });
@@ -57,8 +57,8 @@ export function stageSkills(sourceDir, skillsDir) {
 }
 
 /**
- * Returns [{ name, dir, installed: [...], skipped: [...] }]。
- * skipped は利用者が自分で置いた同じ名前のフォルダ。
+ * Returns [{ name, dir, installed: [...], skipped: [...] }].
+ * skipped is a same-named folder the user placed themselves.
  */
 export function installSkills(ctx, sourceDir) {
   const names = skillNames(sourceDir);
@@ -90,7 +90,7 @@ function isLink(file) {
   }
 }
 
-/** setup が置いたスキルだけを消す。 */
+/** Remove only the skills setup installed. */
 export function removeSkills(ctx, names) {
   const removed = [];
   for (const target of skillTargets(ctx)) {

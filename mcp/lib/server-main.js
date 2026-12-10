@@ -5,9 +5,9 @@ import { followingVault } from "./following-vault.js";
 import { registerTools } from "../tools.js";
 import { VERSION } from "./version.js";
 
-/** stdio で MCP サーバーを動かす。 */
+/** Runs the MCP server over stdio. */
 export async function runServer() {
-  // 拡張の「保存先」で切り替えたら、次の呼び出しから新しい保存先を使う
+  // After switching in the extension's 保存先 (save location), the next call uses the new location
   const vault = followingVault();
   const server = new McpServer(
     { name: "sympl", version: VERSION },

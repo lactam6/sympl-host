@@ -4,8 +4,8 @@ import path from "node:path";
 
 const CONFIG_FILE = "config.json";
 
-// 旧名 YAML Notes の名前も読む（docs/decisions/2026-12-06-sympl-pr1-saving.md
-// の「旧名の互換」）。新しい名前が優先で、旧名は新しい側に何もないときだけ使う。
+// Also read the old YAML Notes name (the "legacy name compatibility" section
+// of docs/decisions/2026-12-06-sympl-pr1-saving.md). The new name wins; the old name is used only when the new one has nothing.
 const ENV = {
   vault: ["SYMPL_VAULT", "YAML_NOTES_VAULT"],
   configDir: ["SYMPL_CONFIG_DIR", "YAML_NOTES_CONFIG_DIR"],

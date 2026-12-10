@@ -8,7 +8,7 @@ export function validateYaml(content) {
     };
   }
   try {
-    // 1タブに複数の YAML 文書を --- で並べられるようにする
+    // Allow several YAML documents in one tab, separated by ---
     yaml.loadAll(content, undefined, { filename: "note.yaml" });
     return { ok: true, errors: [] };
   } catch (error) {

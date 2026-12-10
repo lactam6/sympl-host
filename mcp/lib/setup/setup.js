@@ -1,4 +1,4 @@
-// sympl-host setup / uninstall / status の中身。画面への出力は cli.js が受け持つ。
+// The internals of sympl-host setup / uninstall / status. cli.js handles screen output.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -23,7 +23,7 @@ function configOptions(ctx) {
   return { env: ctx.env, home: ctx.home, platform: ctx.platform };
 }
 
-/** 本体を置き、Chrome に登録し、保存先を決める（AI とスキルには触らない）。 */
+/** Install the program, register with Chrome, and decide the save location (does not touch AI or skills). */
 export function installHost(ctx, runtime, options = {}) {
   const extensionIds = [
     ...new Set([...DEFAULT_EXTENSION_IDS, ...(options.extensionIds || []), ...findUnpackedSymplIds(ctx)]),
@@ -45,7 +45,7 @@ export function installHost(ctx, runtime, options = {}) {
     userDataDirs: options.userDataDirs || [],
   });
 
-  // 保存先: 指定があればそれ、前に決めたものがあればそのまま、なければ既定
+  // Save location: the given one if any, else the previously chosen one, else the default
   const cfg = configOptions(ctx);
   let vaultPath;
   if (options.vault) {
@@ -60,7 +60,7 @@ export function installHost(ctx, runtime, options = {}) {
   return { plan, updated, launcher, hosts, vaultPath, extensionIds };
 }
 
-/** setup 全体。ask(question) は yes / no を返す（スキルを入れるか）。 */
+/** Full setup. ask(question) returns yes / no (whether to install skills). */
 export async function setup(ctx, runtime, options = {}, ask = async () => true) {
   const host = installHost(ctx, runtime, options);
   const server = host.plan.command("serve");
@@ -77,8 +77,8 @@ export async function setup(ctx, runtime, options = {}, ask = async () => true) 
 }
 
 /**
- * Claude Desktop の .mcpb から起動したとき、最初に Chrome との接続を整える。
- * 何度呼んでもよい（中身が同じなら写さない）。失敗しても MCP サーバーは動かす。
+ * When started from Claude Desktop's .mcpb, set up the connection to Chrome first.
+ * Safe to call any number of times (no copy when contents are the same). The MCP server runs even if this fails.
  */
 export function ensureNativeHost(ctx, runtime) {
   return installHost(ctx, runtime, { copyBinary: true });

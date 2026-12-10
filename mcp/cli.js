@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// sympl-host のコマンド。npm のパッケージと実行ファイルの入口。
-//   sympl-host setup        … Chrome と AI に登録する（npx sympl-host setup）
+// Commands for sympl-host. Entry point for the npm package and executable.
+//   sympl-host setup        … register with Chrome and AI (npx sympl-host setup)
 //   sympl-host status / uninstall
-//   sympl-host serve        … MCP サーバー（AI が呼ぶ）
-//   sympl-host native-host  … Chrome が呼ぶ
+//   sympl-host serve        … MCP server (called by AI)
+//   sympl-host native-host  … called by Chrome
 import readline from "node:readline/promises";
 
 import { createContext } from "./lib/setup/context.js";
@@ -48,7 +48,7 @@ function parse(argv) {
     else if (arg === "--skills") out.skills = true;
     else if (arg === "--no-skills") out.skills = false;
     else if (arg === "--no-ai") out.clients = false;
-    // Chrome は拡張の origin（と Windows ではウィンドウの番号）を引数に付けて呼ぶ
+    // Chrome calls this with the extension origin (and the window number on Windows) as arguments
     else if (arg.startsWith("chrome-extension://") || arg.startsWith("--parent-window=")) {
       if (!out.command) out.command = "native-host";
     } else if (!arg.startsWith("-") && !out.command) out.command = arg;
@@ -158,7 +158,7 @@ async function runUninstall(args) {
 }
 
 async function runServe() {
-  // Claude Desktop の .mcpb から起動したときは、Chrome との接続も整える
+  // When started from Claude Desktop's .mcpb, also set up the connection to Chrome
   if (process.env.SYMPL_AUTO_SETUP === "1") {
     try {
       const { ensureNativeHost } = await import("./lib/setup/setup.js");

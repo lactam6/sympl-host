@@ -1,5 +1,5 @@
-// AI のクライアント（Claude Code・Claude Desktop・opencode）に MCP サーバーを登録する。
-// どれも名前は "sympl"。入っていないクライアントには何もしない。
+// Register the MCP server with AI clients (Claude Code, Claude Desktop, opencode).
+// All use the name "sympl". Do nothing for clients that are not installed.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -7,7 +7,7 @@ import { exists, readJsonFile, which, writeJsonFile, xdgConfigHome } from "./con
 
 export const SERVER_NAME = "sympl";
 
-// 登録が sympl-host のものか（解除のとき、利用者が自分で書いた別の "sympl" を消さないため）
+// Whether the registration belongs to sympl-host (so uninstall does not remove a different "sympl" the user wrote by hand)
 function isOurs(text) {
   return /sympl-host|server\.js|sympl-host\.mjs|cli\.js/.test(text);
 }
@@ -25,7 +25,7 @@ const claudeCode = {
   },
   register(ctx, server) {
     const bin = claudeBin(ctx);
-    // 同じ名前があると add が失敗するので、先に消す（なければ失敗するが構わない）
+    // add fails when the same name exists, so remove it first (it fails if absent, which is fine)
     ctx.run(bin, ["mcp", "remove", SERVER_NAME, "--scope", "user"]);
     const result = ctx.run(bin, [
       "mcp",
@@ -70,7 +70,7 @@ export function claudeDesktopConfigPath(ctx) {
   return path.join(xdgConfigHome(ctx), "Claude", "claude_desktop_config.json");
 }
 
-/** JSON の設定ファイルの一部を書き換える。読めない（コメント入りなど）ときは触らずに投げる。 */
+/** Rewrite part of a JSON config file. If it cannot be read (e.g. contains comments), throw without touching it. */
 function editJson(file, edit) {
   let value = {};
   if (exists(file)) {
@@ -79,7 +79,7 @@ function editJson(file, edit) {
     } catch (error) {
       throw new Error(`${file} を JSON として読めないため、書き換えませんでした（${error.message}）`);
     }
-    // 初めて書き換えるときだけ、元のファイルを残す
+    // Keep the original file only on the first rewrite
     const backup = `${file}.before-sympl-host`;
     if (!exists(backup)) fs.copyFileSync(file, backup);
   }
@@ -170,8 +170,8 @@ const opencode = {
 export const CLIENTS = [claudeCode, claudeDesktop, opencode];
 
 /**
- * 入っているクライアントに登録する。
- * Returns [{ name, status: "registered" | "failed" | "absent", detail, manual }]。
+ * Register with the clients that are installed.
+ * Returns [{ name, status: "registered" | "failed" | "absent", detail, manual }].
  */
 export function registerClients(ctx, server) {
   return CLIENTS.map((client) => {

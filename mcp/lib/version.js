@@ -1,2 +1,2 @@
-// sympl-host の版。package.json の version と揃える（test/cli.test.js で確かめる）
+// The sympl-host version. Keep it in sync with version in package.json (checked in test/cli.test.js)
 export const VERSION = "0.2.0";

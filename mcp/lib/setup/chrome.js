@@ -1,7 +1,7 @@
-// Chrome（と Chromium 系のブラウザ）に native messaging host を登録する。
-// macOS・Linux はブラウザごとのフォルダに JSON を置き、Windows はレジストリに
-// JSON の場所を書く。Chrome は拡張が接続するたびにこの登録を読むので、
-// 登録のあと拡張を入れ直したり Chrome を再起動したりしなくてよい。
+// Register the native messaging host with Chrome (and Chromium-based browsers).
+// On macOS and Linux, put a JSON file in each browser's folder; on Windows, write
+// the JSON location to the registry. Chrome reads this registration every time an
+// extension connects, so there is no need to reinstall the extension or restart Chrome after registering.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -9,9 +9,9 @@ import { exists, installDir, writeFileAtomic, writeJsonFile } from "./context.js
 
 export const HOST_NAME = "io.github.lactam6.sympl";
 
-// Chrome ウェブストアの Sympl。ストアの ID は掲載ごとに決まり、版を上げても変わらない
+// Sympl from the Chrome Web Store. The store ID is fixed per listing and does not change across versions
 export const STORE_EXTENSION_ID = "pfbddaaongacnhaglbjgddahlojgjkif";
-// 開発リポジトリの npm run dist で作る dist/sympl（manifest に key 入り）
+// dist/sympl built by npm run dist in the dev repository (the manifest contains the key)
 export const LOCAL_BUILD_EXTENSION_ID = "idlfakdfgcogclkokoeanmdelegfpkjp";
 export const DEFAULT_EXTENSION_IDS = [STORE_EXTENSION_ID, LOCAL_BUILD_EXTENSION_ID];
 
@@ -23,9 +23,9 @@ export function isExtensionId(value) {
 }
 
 /**
- * Chromium 系のブラウザ。profile はユーザーデータのフォルダ（入っているかの判定と、
- * 手元で読み込んだ Sympl の ID 探しに使う）、hostDir は登録の JSON の置き場所、
- * regKey は Windows の登録先。
+ * Chromium-based browsers. profile is the user data folder (used to detect
+ * installation and to find the ID of a locally loaded Sympl), hostDir is where
+ * the registration JSON goes, and regKey is the Windows registration target.
  */
 export function browsers(ctx) {
   const { home, env, platform } = ctx;
@@ -46,7 +46,7 @@ export function browsers(ctx) {
   }
   if (platform === "win32") {
     const local = env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-    // Brave は Chrome のレジストリの登録を読む
+    // Brave reads Chrome's registry registration
     return [
       ["Google Chrome", "Google/Chrome/User Data", "Google\\Chrome"],
       ["Chromium", "Chromium/User Data", "Chromium"],
@@ -73,7 +73,7 @@ export function browsers(ctx) {
   }));
 }
 
-/** 登録するブラウザ。Chrome はまだ起動したことがなくても登録し、ほかは入っているものだけ。 */
+/** Browsers to register. Chrome is registered even if it has never been started; the others only if installed. */
 export function targetBrowsers(ctx) {
   return browsers(ctx).filter((b, i) => i === 0 || exists(b.profile));
 }
@@ -90,8 +90,8 @@ function profileDirs(root) {
 }
 
 /**
- * 「パッケージ化されていない拡張機能を読み込む」で入れた Sympl の ID。
- * 読み込んだフォルダに vault-client.js があり、manifest が nativeMessaging を求めるものを Sympl とみなす。
+ * IDs of Sympl loaded via "Load unpacked extension".
+ * A loaded folder is treated as Sympl when it contains vault-client.js and its manifest requests nativeMessaging.
  */
 export function findUnpackedSymplIds(ctx) {
   const ids = new Set();
@@ -107,13 +107,13 @@ export function findUnpackedSymplIds(ctx) {
         if (!settings || typeof settings !== "object") continue;
         for (const [id, setting] of Object.entries(settings)) {
           if (!isExtensionId(id) || typeof setting?.path !== "string") continue;
-          if (!path.isAbsolute(setting.path)) continue; // ストアから入れたものは相対パス
+          if (!path.isAbsolute(setting.path)) continue; // store-installed extensions have a relative path
           if (!exists(path.join(setting.path, "vault-client.js"))) continue;
           try {
             const manifest = JSON.parse(fs.readFileSync(path.join(setting.path, "manifest.json"), "utf8"));
             if (manifest?.permissions?.includes("nativeMessaging")) ids.add(id);
           } catch {
-            // manifest が読めないものは除く
+            // catch-ok: skip entries whose manifest cannot be read
           }
         }
       }
@@ -135,7 +135,7 @@ export function mergeOrigins(existing, ids) {
   return [...new Set([...existing, ...ids.map((id) => `chrome-extension://${id}/`)])];
 }
 
-/** Chrome が起動するプログラム。Chrome は引数を足して呼ぶので、"native-host" を付けて渡す。 */
+/** The program Chrome launches. Chrome calls it with extra arguments, so pass "native-host" as an argument. */
 export function writeHostLauncher(ctx, { command, args }) {
   const dir = installDir(ctx);
   if (ctx.platform === "win32") {
@@ -161,9 +161,9 @@ function manifestFor(launcher, origins) {
 }
 
 /**
- * 登録を書く。前からある登録の allowed_origins は残す（開発版とストア版の両方で使えるように）。
- * userDataDirs: Chrome を --user-data-dir で起動している場合の、そのフォルダ。
- * Returns [{ browser, file }]。
+ * Write the registration. Keep allowed_origins from an existing registration (so both the dev and store builds work).
+ * userDataDirs: the folder when Chrome is started with --user-data-dir.
+ * Returns [{ browser, file }].
  */
 export function registerHost(ctx, { launcher, extensionIds, userDataDirs = [] }) {
   const written = [];
@@ -194,7 +194,7 @@ export function registerHost(ctx, { launcher, extensionIds, userDataDirs = [] })
   return written;
 }
 
-/** 登録の一覧（status 用）。 */
+/** The list of registrations (for status). */
 export function registeredHosts(ctx) {
   if (ctx.platform === "win32") {
     const file = path.join(installDir(ctx), `${HOST_NAME}.json`);
@@ -215,7 +215,7 @@ function readLauncher(file) {
   }
 }
 
-/** 登録を消す。Returns 消したものの一覧。 */
+/** Remove the registrations. Returns the list of removed items. */
 export function unregisterHost(ctx) {
   const removed = [];
   if (ctx.platform === "win32") {

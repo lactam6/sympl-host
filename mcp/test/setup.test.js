@@ -1,5 +1,5 @@
-// sympl-host setup / status / uninstall を、一時フォルダをホームにして動かす。
-// 本物の Chrome・Claude の設定には触らない（claude は引数を記録するだけの偽物）。
+// Run sympl-host setup / status / uninstall with a temp folder as home.
+// Nothing real in Chrome or Claude is touched (claude is a fake that only records arguments).
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -18,7 +18,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(HERE, "..", "cli.js");
 const TARGET = process.env.SYMPL_TEST_TARGET || "";
 
-// 手元のソースか、配る形のもの（test/target.js と同じ決め方）
+// The local source or the distributed form (same decision as test/target.js)
 function cli(args) {
   if (!TARGET) return [process.execPath, [CLI, ...args]];
   if (TARGET.endsWith(".mjs")) return [process.execPath, [TARGET, ...args]];
@@ -33,7 +33,7 @@ function sandbox(t) {
   const bin = path.join(home, "fakebin");
   fs.mkdirSync(bin);
   const log = path.join(home, "claude.log");
-  // 偽の claude: 引数を 1 行ずつ記録する。mcp get は記録した add の内容を返す
+  // Fake claude: record the arguments one line at a time. mcp get returns the recorded add content
   fs.writeFileSync(
     path.join(bin, "claude"),
     `#!/bin/sh
@@ -100,7 +100,7 @@ test("findUnpackedSymplIds finds a Sympl folder loaded unpacked, and nothing els
 test("setup registers Chrome, the AI clients and the skills; uninstall takes them back", async (t) => {
   const { home, ctx, env, log, run } = sandbox(t);
 
-  // 入っているクライアントと、利用者の既存の設定
+  // Installed clients and the user's existing config
   const desktopConfig = claudeDesktopConfigPath(ctx);
   fs.mkdirSync(path.dirname(desktopConfig), { recursive: true });
   fs.writeFileSync(desktopConfig, JSON.stringify({ mcpServers: { other: { command: "x" } }, theme: "dark" }));
@@ -115,7 +115,7 @@ test("setup registers Chrome, the AI clients and the skills; uninstall takes the
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Google Chrome/);
 
-  // Chrome: ストア版と指定した ID を許可し、ラッパー経由で native-host を呼ぶ
+  // Chrome: allow the store build and the given ID, and call native-host through the wrapper
   const hostFile = path.join(browsers(ctx)[0].hostDir, "io.github.lactam6.sympl.json");
   const host = JSON.parse(fs.readFileSync(hostFile, "utf8"));
   assert.ok(host.allowed_origins.includes(`chrome-extension://${STORE_EXTENSION_ID}/`));
@@ -125,49 +125,49 @@ test("setup registers Chrome, the AI clients and the skills; uninstall takes the
   assert.match(launcher, /'native-host' "\$@"/);
   if (!TARGET) assert.match(launcher, /cli\.js'/);
   if (TARGET.endsWith(".mjs")) {
-    // npm のパッケージは npx の一時フォルダから ~/.sympl-host へ写して使う
+    // The npm package is copied from npx's temp folder to ~/.sympl-host and used from there
     const copied = path.join(home, ".sympl-host", "sympl-host.mjs");
     assert.ok(fs.existsSync(copied));
     assert.match(launcher, new RegExp(copied.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   }
 
-  // Claude Code: user スコープで登録
+  // Claude Code: register with user scope
   const calls = fs.readFileSync(log, "utf8");
   assert.match(calls, /mcp add --scope user sympl -- .* serve/);
 
-  // Claude Desktop: 既存の設定を残して足す。元のファイルは控える
+  // Claude Desktop: add while keeping the existing config. Back up the original file
   const desktop = JSON.parse(fs.readFileSync(desktopConfig, "utf8"));
   assert.deepEqual(desktop.mcpServers.other, { command: "x" });
   assert.equal(desktop.theme, "dark");
   assert.deepEqual(desktop.mcpServers.sympl.args.slice(-1), ["serve"]);
   assert.ok(fs.existsSync(`${desktopConfig}.before-sympl-host`));
 
-  // opencode: 設定ファイルを作る
+  // opencode: create the config file
   const opencode = JSON.parse(fs.readFileSync(path.join(home, ".config", "opencode", "opencode.json"), "utf8"));
   assert.equal(opencode.mcp.sympl.type, "local");
   assert.equal(opencode.mcp.sympl.command.at(-1), "serve");
 
-  // スキル: 利用者のフォルダには触らず、ないものだけ置く
+  // Skills: do not touch the user's folder; install only the missing ones
   assert.equal(fs.readFileSync(path.join(ownSkill, "SKILL.md"), "utf8"), "mine");
   assert.ok(fs.existsSync(path.join(home, ".claude", "skills", "importing-notes-into-sympl", "SKILL.md")));
   assert.ok(fs.existsSync(path.join(home, ".config", "opencode", "skills", "writing-sympl-notes", "SKILL.md")));
   assert.ok(!fs.existsSync(path.join(home, ".claude", "skills", "material-design-3-ui")));
 
-  // 保存先
+  // Save location
   assert.ok(fs.statSync(vault).isDirectory());
   const status = run("status");
   assert.equal(status.status, 0, status.stderr);
   assert.match(status.stdout, new RegExp(`ノートの保存先: ${vault}`));
   assert.match(status.stdout, new RegExp(STORE_EXTENSION_ID));
 
-  // 2 回目の setup でも壊れない（既存の登録を引き継ぐ）
+  // A second setup does not break anything (it takes over the existing registration)
   assert.equal(run("setup", "--yes").status, 0);
   const again = JSON.parse(fs.readFileSync(hostFile, "utf8"));
   assert.ok(again.allowed_origins.includes(`chrome-extension://${extraId}/`));
   assert.match(run("status").stdout, new RegExp(`ノートの保存先: ${vault}`));
 
-  // native host がラッパー経由で応答する
-  // setup と同じ環境で動かす（XDG_CONFIG_HOME などが本物の設定を指さないように）
+  // The native host answers through the wrapper
+  // Run with the same environment as setup (so XDG_CONFIG_HOME etc. do not point at the real config)
   const hello = await nativeHello(host.path, env);
   assert.equal(hello.ok, true);
   assert.equal(hello.data.version, VERSION);
@@ -247,7 +247,7 @@ test("serve with SYMPL_AUTO_SETUP registers Chrome by itself (Claude Desktop .mc
   const host = JSON.parse(fs.readFileSync(path.join(browsers(ctx)[0].hostDir, "io.github.lactam6.sympl.json"), "utf8"));
   assert.ok(host.allowed_origins.includes(`chrome-extension://${STORE_EXTENSION_ID}/`));
   if (TARGET && !TARGET.endsWith(".mjs")) {
-    // 実行ファイルは ~/.sympl-host/bin へ写し、Claude の拡張の置き場所に左右されないようにする
+    // Copy the executable to ~/.sympl-host/bin so it does not depend on where Claude's extension lives
     assert.match(fs.readFileSync(host.path, "utf8"), new RegExp(path.join(home, ".sympl-host", "bin", "sympl-host")));
   }
 });

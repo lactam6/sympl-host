@@ -1,12 +1,12 @@
-// 今動いている sympl-host がどの形で配られたものかと、setup のあと Chrome や AI が
-// 呼ぶコマンドを決める。
+// Decides which form the running sympl-host was distributed as, and the command
+// Chrome or AI calls after setup.
 //
-//   source … git clone したフォルダ（mcp/cli.js と node_modules）。その場で使う
-//   bundle … npm のパッケージ（node で動かす 1 ファイル sympl-host.mjs）。npx の
-//              一時フォルダは消えたり場所が変わったりするので ~/.sympl-host へ写す
-//   binary … Node.js の要らない実行ファイル（Homebrew・.pkg・Claude Desktop の .mcpb）
+//   source … the git-cloned folder (mcp/cli.js and node_modules). Used in place.
+//   bundle … the npm package (a single sympl-host.mjs run with node). npx's
+//            temp folder may vanish or move, so copy it to ~/.sympl-host
+//   binary … an executable that needs no Node.js (Homebrew, .pkg, Claude Desktop .mcpb)
 //
-// 形はビルドのときに process.env.SYMPL_BUILD へ埋め込む（scripts/build-dist.mjs）。
+// The form is embedded into process.env.SYMPL_BUILD at build time (scripts/build-dist.mjs).
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,7 +24,7 @@ function moduleDir() {
   }
 }
 
-/** Homebrew の Cellar の中の版付きのパスを、版が上がっても変わらない <prefix>/bin のパスにする。 */
+/** Turn a versioned path inside Homebrew's Cellar into a <prefix>/bin path that stays the same across upgrades. */
 export function stableBinPath(file, existsFn = exists) {
   const match = /^(.*)[/\\]Cellar[/\\][^/\\]+[/\\][^/\\]+[/\\]bin[/\\]([^/\\]+)$/.exec(file);
   if (match) {
@@ -38,7 +38,7 @@ function firstExisting(candidates) {
   return candidates.find((dir) => exists(path.join(dir, "writing-sympl-notes", "SKILL.md"))) || "";
 }
 
-/** 今動いているものの形と場所。 */
+/** The form and location of what is running now. */
 export function currentRuntime(ctx, { kind = BUILD } = {}) {
   if (kind === "binary") {
     const self = ctx.execPath;
@@ -61,19 +61,19 @@ export function currentRuntime(ctx, { kind = BUILD } = {}) {
       skillsDir: firstExisting([path.join(dir, "skills")]),
     };
   }
-  // source: lib/setup/runtime.js から mcp/ へ
+  // source: from lib/setup/runtime.js up to mcp/
   const mcpDir = path.resolve(moduleDir(), "..", "..");
   return {
     kind: "source",
     self: path.join(mcpDir, "cli.js"),
     skillsDir: firstExisting([
       path.join(mcpDir, "..", "skills"), // lactam6/sympl-host
-      path.join(mcpDir, "..", ".opencode", "skills"), // 開発リポジトリ
+      path.join(mcpDir, "..", ".opencode", "skills"), // the dev repository
     ]),
   };
 }
 
-/** Claude Desktop など GUI のアプリからも見つかる node の場所。 */
+/** The node location that GUI apps like Claude Desktop can find too. */
 export function nodePath(ctx) {
   return stableBinPath(ctx.execPath);
 }
@@ -88,9 +88,9 @@ function isEphemeral(file) {
 }
 
 /**
- * setup のあとの置き場所。
- *   copies: [from, to] の組（本体を ~/.sympl-host へ写す）
- *   command(sub): AI や Chrome が呼ぶ { command, args }
+ * Where things go after setup.
+ *   copies: [from, to] pairs (copy the program to ~/.sympl-host)
+ *   command(sub): the { command, args } that AI or Chrome calls
  */
 export function installPlan(ctx, runtime, { copyBinary = false } = {}) {
   const dir = installDir(ctx);
@@ -131,7 +131,7 @@ export function installPlan(ctx, runtime, { copyBinary = false } = {}) {
   };
 }
 
-/** 中身が同じなら写さない（Claude Desktop は起動のたびに呼ぶので）。 */
+/** Skip the copy when the contents are the same (Claude Desktop calls this on every start). */
 export function copyIfChanged(from, to) {
   if (path.resolve(from) === path.resolve(to)) return false;
   try {
@@ -139,7 +139,7 @@ export function copyIfChanged(from, to) {
     const b = fs.readFileSync(to);
     if (a.equals(b)) return false;
   } catch {
-    // まだない
+    // catch-ok: if they cannot be compared (the destination does not exist yet), copy. If the source cannot be read, it throws below
   }
   fs.mkdirSync(path.dirname(to), { recursive: true });
   const temp = `${to}.tmp-${process.pid}`;
