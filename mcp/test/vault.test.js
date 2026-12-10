@@ -223,7 +223,7 @@ test("tabs added externally while the editor is open are preserved on the next s
   });
   assert.ok(first.data.hashes[tabB.id]);
 
-  // エディタは自分が知っているタブの hash だけを base に入れる
+  // The editor puts only the hashes of tabs it knows into base
   const second = await vault.saveState({
     state: loaded.data.state,
     baseHashes: { [tabA.id]: loaded.data.hashes[tabA.id] },
@@ -613,4 +613,42 @@ test("the conflict scan runs outside the lock and is spaced out", async (t) => {
   await vault.loadState();
   assert.equal(lockedDuringList, false, "osascript ran while holding the lock");
   assert.equal(cloud.lists, 1);
+});
+
+test("editTab insert keeps the trailing-newline state and places blocks correctly", async () => {
+  const { vault } = await makeVault();
+  const created = await vault.createDocument({
+    title: "D",
+    tabs: [{ title: "a", content: "a\nb\n" }, { title: "b", content: "a\nb" }],
+  });
+  const [withNl, withoutNl] = created.data.document.tabs;
+  const insert = async (tab, args) => {
+    const read = await vault.readTab(tab.id);
+    await vault.editTab({ tabId: tab.id, baseHash: read.data.hash, mode: "insert", ...args });
+    return (await vault.readTab(tab.id)).data.content;
+  };
+  assert.equal(await insert(withNl, { text: "x" }), "a\nb\nx\n");
+  assert.equal(await insert(withNl, { text: "m", afterLine: 1 }), "a\nm\nb\nx\n");
+  assert.equal(await insert(withNl, { text: "top", afterLine: 0 }), "top\na\nm\nb\nx\n");
+  assert.equal(await insert(withoutNl, { text: "x" }), "a\nb\nx");
+  assert.equal(await insert(withoutNl, { text: "m", afterLine: 1 }), "a\nm\nb\nx");
+});
+
+test("editTab replaceText accepts a partial hash from a truncated read but replace rejects it", async () => {
+  const { vault } = await makeVault();
+  const full = Array.from({ length: 2500 }, (_, i) => `k${i}: ${i}`).join("\n") + "\n";
+  const created = await vault.createDocument({ title: "D", tabs: [{ title: "a", content: full }] });
+  const tabId = created.data.document.tabs[0].id;
+  const read = await vault.readTab(tabId);
+  assert.equal(read.data.truncated, true);
+  assert.ok(read.data.hash.startsWith("partial:"));
+  await assert.rejects(
+    vault.editTab({ tabId, baseHash: read.data.hash, mode: "replace", content: read.data.content }),
+    { code: "INVALID_ARGUMENT" }
+  );
+  await vault.editTab({ tabId, baseHash: read.data.hash, mode: "replaceText", oldText: "k5: 5\n", newText: "k5: five\n" });
+  const after = (await vault.readTab(tabId, { limit: 5000 })).data;
+  assert.equal(after.totalLines, 2501);
+  assert.ok(after.content.includes("k5: five\n"));
+  assert.ok(!after.hash.startsWith("partial:"));
 });

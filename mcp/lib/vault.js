@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import { cloudConflictsFor } from "./cloud-conflicts.js";
@@ -24,7 +25,36 @@ const IMAGE_EXTENSIONS = {
 };
 const LOCK_TIMEOUT_MS = 5000;
 const LOCK_STALE_MS = 30000;
+const PARTIAL_HASH_PREFIX = "partial:";
 const LOCK_RETRY_MS = 30;
+const LOCK_HEARTBEAT_MS = 5000;
+// A lock whose holder is a live process on this machine is only broken after this long
+const LOCK_ALIVE_STALE_MS = 5 * 60000;
+// Tokens of locks held by this process right now
+const activeLockTokens = new Set();
+
+/**
+ * Decides whether a lock file whose mtime is older than LOCK_STALE_MS may be broken.
+ * The token is `${hostname}|${pid}|${uuid}`. A holder in this process is never stale.
+ * For a holder on this machine (hostname matches) the pid decides: dead means stale,
+ * alive means stale only after LOCK_ALIVE_STALE_MS. For other machines (e.g. a vault
+ * synced by iCloud) the pid is meaningless, so the mtime alone decides.
+ */
+async function isLockBreakable(lockPath, ageMs) {
+  const token = await fs.readFile(lockPath, "utf8").catch(() => ""); // catch-ok: unreadable token falls back to mtime only
+  if (activeLockTokens.has(token)) return false;
+  const [host, pidText] = token.split("|");
+  const pid = Number(pidText);
+  if (host === os.hostname() && Number.isInteger(pid) && pid > 0) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      return error?.code === "ESRCH" || ageMs > LOCK_ALIVE_STALE_MS;
+    }
+    return ageMs > LOCK_ALIVE_STALE_MS;
+  }
+  return true;
+}
 // Starting osascript is slow, so iCloud's conflict versions are looked for at most this often
 const CONFLICT_SCAN_INTERVAL_MS = 10000;
 const CONFLICT_COPY_SUFFIX = "（競合コピー）";
@@ -340,6 +370,37 @@ function summaryTab(tab, hash = undefined) {
   };
 }
 
+function sameList(a, b) {
+  return a.length === b.length && a.every((value, i) => value === b[i]);
+}
+
+// Optional save-request field: { docs: {id: {title, tabIds}}, tabs: {id: {title}} }.
+// Returns null when absent or malformed (then the editor's titles and order win).
+function normalizeBaseStructure(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const docs = new Map();
+  const tabs = new Map();
+  for (const [id, doc] of Object.entries(value.docs || {})) {
+    if (doc && typeof doc.title === "string" && Array.isArray(doc.tabIds)) {
+      docs.set(id, { title: doc.title, tabIds: doc.tabIds.filter((x) => typeof x === "string") });
+    }
+  }
+  for (const [id, tab] of Object.entries(value.tabs || {})) {
+    if (tab && typeof tab.title === "string") tabs.set(id, { title: tab.title });
+  }
+  return { docs, tabs };
+}
+
+// Optional save-request field: { tabId: [hash...] } -> Map<tabId, Set<hash>>
+function normalizeAltHashes(value) {
+  const out = new Map();
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  for (const [id, list] of Object.entries(value)) {
+    if (Array.isArray(list)) out.set(id, new Set(list.filter((x) => typeof x === "string")));
+  }
+  return out;
+}
+
 function summaryDoc(doc) {
   return {
     id: doc.id,
@@ -564,7 +625,7 @@ export class Vault {
       if (!name.endsWith(".json")) continue;
       const imageId = name.slice(0, -5);
       if (!IMAGE_ID_PATTERN.test(imageId)) continue;
-      const metadata = await this.readImageMetadata(imageId).catch(() => null);
+      const metadata = await this.readImageMetadata(imageId).catch(() => null); // catch-ok: drop broken image metadata from the list
       if (metadata) images.push(metadata);
     }
     images.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
@@ -584,12 +645,13 @@ export class Vault {
         if (error?.code !== "EEXIST") throw error;
         try {
           const stat = await fs.stat(lockPath);
-          if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-            await fs.unlink(lockPath).catch(() => {});
+          const age = Date.now() - stat.mtimeMs;
+          if (age > LOCK_STALE_MS && (await isLockBreakable(lockPath, age))) {
+            await fs.unlink(lockPath).catch(() => {}); // catch-ok: another process removed it first
             continue;
           }
         } catch {
-          // ロックが消えた場合はすぐ再試行する
+          // catch-ok: if the lock is gone, retry right away
         }
         if (Date.now() - startedAt > LOCK_TIMEOUT_MS) {
           throw new NotesError(
@@ -601,11 +663,27 @@ export class Vault {
       }
     }
 
+    const token = `${os.hostname()}|${process.pid}|${randomUUID()}`;
+    activeLockTokens.add(token);
+    // Keep the mtime fresh so a long-running holder is not judged stale
+    const heartbeat = setInterval(() => {
+      const now = new Date();
+      fs.utimes(lockPath, now, now).catch(() => {}); // catch-ok: the lock may have been removed; the next check handles it
+    }, LOCK_HEARTBEAT_MS);
+    heartbeat.unref();
+
     try {
+      await handle.writeFile(token).catch(() => {}); // catch-ok: without a token the lock falls back to mtime-only staleness
       return await fn();
     } finally {
-      await handle.close().catch(() => {});
-      await fs.unlink(lockPath).catch(() => {});
+      clearInterval(heartbeat);
+      activeLockTokens.delete(token);
+      await handle.close().catch(() => {}); // catch-ok: cleanup. The result of the inner work takes priority
+      // Remove the lock only if it is still ours (it may have been broken and re-taken)
+      const current = await fs.readFile(lockPath, "utf8").catch(() => null); // catch-ok: already gone
+      if (current === token) {
+        await fs.unlink(lockPath).catch(() => {}); // catch-ok: if it remains, it is removed as a stale lock after LOCK_STALE_MS
+      }
     }
   }
 
@@ -736,7 +814,13 @@ export class Vault {
     return result;
   }
 
-  async #saveStateLocked({ state, baseHashes = {}, baseDocIds = [] } = {}) {
+  async #saveStateLocked({
+    state,
+    baseHashes = {},
+    baseDocIds = [],
+    baseStructure = null,
+    altHashes = null,
+  } = {}) {
     {
       const index = await this.readIndex();
       const incoming = normalizeIncomingState(state);
@@ -746,6 +830,28 @@ export class Vault {
       const baseDocSet = new Set(
         Array.isArray(baseDocIds) ? baseDocIds.filter(isSafeId) : []
       );
+      // Optional: the folder's titles and tab order as of the editor's last sync.
+      // Without it, titles and order are taken from the editor as before
+      const structure = normalizeBaseStructure(baseStructure);
+      const alt = normalizeAltHashes(altHashes);
+      // The content on disk is what the editor last saw (or submitted in a save
+      // whose reply it never received)
+      const matchesBase = (tabId, hash) =>
+        hash === base[tabId] || (alt.get(tabId)?.has(hash) ?? false);
+      // The editor deleted this tab if it had a base hash, or (when the editor
+      // sent its structure) listed the tab in that document
+      const editorKnewTab = (docId, tabId, wasBaseDoc) =>
+        Object.prototype.hasOwnProperty.call(base, tabId) ||
+        Boolean(wasBaseDoc && structure?.docs.get(docId)?.tabIds.includes(tabId));
+      // A deletion is safe unless the file changed since the editor saw it
+      const changedSinceBase = (tabId, cur) => {
+        if (!cur?.exists) return false;
+        if (typeof base[tabId] !== "string") {
+          return !Object.prototype.hasOwnProperty.call(base, tabId);
+        }
+        return !matchesBase(tabId, cur.hash);
+      };
+      let structureKept = false;
       const incomingDocIds = new Set(incoming.documents.map((doc) => doc.id));
       const incomingTabIds = new Set(
         incoming.documents.flatMap((doc) => doc.tabs.map((tab) => tab.id))
@@ -797,7 +903,7 @@ export class Vault {
               finalContentHash = cur.hash;
             } else if (localHash === cur.hash) {
               finalContentHash = cur.hash;
-            } else if (cur.hash === baseHash) {
+            } else if (matchesBase(tab.id, cur.hash)) {
               writes.set(tab.id, {
                 docId: doc.id,
                 content: tab.content,
@@ -862,38 +968,83 @@ export class Vault {
           }
 
           if (outTabs.some((candidate) => candidate.id === tab.id)) continue;
+          let tabTitle = tab.title;
+          const baseTab = structure?.tabs.get(tab.id);
+          if (
+            baseTab &&
+            cur?.meta &&
+            tab.title === baseTab.title &&
+            cur.meta.title !== baseTab.title
+          ) {
+            // Renamed meanwhile (by the AI) while the editor did not touch the title
+            tabTitle = cur.meta.title;
+            structureKept = true;
+          }
           outTabs.push({
             id: tab.id,
-            title: tab.title,
+            title: tabTitle,
             createdAt: cur?.meta?.createdAt ?? tab.createdAt,
             updatedAt: tab.updatedAt,
           });
           if (finalContentHash !== null) hashFor.set(tab.id, finalContentHash);
         }
 
-        // エディタで削除されたタブと、編集中に外部で追加されたタブを分ける
+        // Tell tabs deleted in the editor apart from tabs added externally while editing
         if (currentDoc) {
           for (const meta of currentDoc.tabs) {
             if (incomingTabIds.has(meta.id)) continue;
             if (outTabs.some((tab) => tab.id === meta.id)) continue;
 
-            if (Object.prototype.hasOwnProperty.call(base, meta.id)) {
+            const cur = current.get(meta.id);
+            if (
+              editorKnewTab(currentDoc.id, meta.id, wasBaseDoc) &&
+              !changedSinceBase(meta.id, cur)
+            ) {
               deletes.set(meta.id, { docId: currentDoc.id });
               removed.push(meta.id);
             } else {
-              const cur = current.get(meta.id);
+              // Added externally, or edited externally after the editor read it:
+              // keep it, and its hash tells the editor to show it
               outTabs.push({ ...meta });
               if (cur?.hash) hashFor.set(meta.id, cur.hash);
             }
           }
         }
 
+        let docTitle = doc.title;
+        const baseDoc = structure?.docs.get(doc.id);
+        if (currentDoc && baseDoc) {
+          if (doc.title === baseDoc.title && currentDoc.title !== baseDoc.title) {
+            docTitle = currentDoc.title;
+            structureKept = true;
+          }
+          // The editor did not reorder, but the order changed meanwhile: follow it
+          const sentIds = [...new Set(doc.tabs.map((tab) => tab.id))];
+          const currentOrder = currentDoc.tabs.map((meta) => meta.id);
+          if (
+            sameList(sentIds, baseDoc.tabIds) &&
+            !sameList(currentOrder, baseDoc.tabIds)
+          ) {
+            const byId = new Map(outTabs.map((tab) => [tab.id, tab]));
+            const ordered = currentOrder.filter((id) => byId.has(id));
+            const placed = new Set(ordered);
+            const next = [
+              ...ordered.map((id) => byId.get(id)),
+              ...outTabs.filter((tab) => !placed.has(tab.id)),
+            ];
+            if (!sameList(next.map((tab) => tab.id), outTabs.map((tab) => tab.id))) {
+              outTabs.splice(0, outTabs.length, ...next);
+              structureKept = true;
+            }
+          }
+        }
+
         if (outTabs.length === 0) {
           if (conflictsByDoc.has(doc.id)) {
-            // 競合コピーをエディタが作るまで、空のドキュメントとして残す
+            // Keep it as an empty document until the editor makes a conflict copy
             finalDocs.push({
               id: doc.id,
-              title: doc.title,
+              title: docTitle,
               activeTabId: null,
               createdAt: currentDoc?.createdAt ?? doc.createdAt,
               updatedAt: doc.updatedAt,
@@ -911,7 +1062,7 @@ export class Vault {
 
         finalDocs.push({
           id: doc.id,
-          title: doc.title,
+          title: docTitle,
           activeTabId,
           createdAt: currentDoc?.createdAt ?? doc.createdAt,
           updatedAt: doc.updatedAt,
@@ -919,8 +1070,8 @@ export class Vault {
         });
       }
 
-      // エディタが知らないドキュメント（MCP が追加したもの）は残す。
-      // ただし baseDocIds にあり、エディタから消えたものは削除対象にする。
+      // Keep documents the editor does not know about (added by MCP).
+      // But ones in baseDocIds that disappeared from the editor are deleted.
       for (const currentDoc of index.documents) {
         if (incomingDocIds.has(currentDoc.id)) continue;
         const wasBaseDoc = baseDocSet.has(currentDoc.id);
@@ -929,7 +1080,11 @@ export class Vault {
         for (const meta of currentDoc.tabs) {
           // Moved into a document the editor sent
           if (incomingTabIds.has(meta.id)) continue;
-          if (wasBaseDoc && Object.prototype.hasOwnProperty.call(base, meta.id)) {
+          if (
+            wasBaseDoc &&
+            editorKnewTab(currentDoc.id, meta.id, wasBaseDoc) &&
+            !changedSinceBase(meta.id, current.get(meta.id))
+          ) {
             deletes.set(meta.id, { docId: currentDoc.id });
             removed.push(meta.id);
           } else {
@@ -1007,6 +1162,7 @@ export class Vault {
           removedDocuments: [...new Set(removedDocuments)],
           documents: finalDocs.map(summaryDoc),
           activeDocumentId,
+          ...(structureKept ? { structureKept: true } : {}),
         },
       };
     }
@@ -1135,6 +1291,7 @@ export class Vault {
     const max = Math.max(1, Math.min(5000, Math.floor(Number(limit) || 2000)));
     const end = Math.min(lines.length, start + max);
     const slice = lines.slice(start, end);
+    const truncated = start > 0 || end < lines.length;
 
     return {
       ok: true,
@@ -1144,12 +1301,14 @@ export class Vault {
         tabId: tab.id,
         title: tab.title,
         content: slice.join("\n"),
-        hash: hashContent(content),
+        // A partial read gets a "partial:" hash: usable for replaceText / insert,
+        // but rejected by mode "replace" (the content would drop the unread lines)
+        hash: truncated ? `${PARTIAL_HASH_PREFIX}${hashContent(content)}` : hashContent(content),
         updatedAt,
         totalLines: lines.length,
         offset: start,
         limit: end - start,
-        truncated: start > 0 || end < lines.length,
+        truncated,
       },
     };
   }
@@ -1254,10 +1413,10 @@ export class Vault {
       );
 
       for (const tab of doc.tabs) {
-        await fs.unlink(this.tabPath(doc.id, tab.id)).catch(() => {});
+        await fs.unlink(this.tabPath(doc.id, tab.id)).catch(() => {}); // catch-ok: the content was copied to trash. The leftover file is not in the index, so it is never read
         this.#wrote(this.tabPath(doc.id, tab.id));
       }
-      await fs.rmdir(this.docDir(doc.id)).catch(() => {});
+      await fs.rmdir(this.docDir(doc.id)).catch(() => {}); // catch-ok: keep it if not empty
 
       index.documents.splice(position, 1);
       if (index.ui.activeDocumentId === doc.id) {
@@ -1355,7 +1514,15 @@ export class Vault {
       const before = await readIfExists(file);
       assert(before !== null, "NOT_FOUND", "タブのファイルがありません");
       const currentHash = hashContent(before);
-      if (currentHash !== baseHash) {
+      const isPartial = baseHash.startsWith(PARTIAL_HASH_PREFIX);
+      if (isPartial) {
+        assert(
+          mode !== "replace",
+          "INVALID_ARGUMENT",
+          "notes_read_tab が一部の行だけを返したため、全文置換（replace）はできません。offset / limit でタブの全行を読み直すか、replaceText / insert を使ってください。"
+        );
+      }
+      if (currentHash !== (isPartial ? baseHash.slice(PARTIAL_HASH_PREFIX.length) : baseHash)) {
         throw new NotesError(
           "CONFLICT",
           "タブが別の場所で更新されています。notes_read_tab で読み直してください。",
@@ -1391,12 +1558,15 @@ export class Vault {
       } else if (mode === "insert") {
         assert(typeof text === "string", "INVALID_ARGUMENT", "text が必要です");
         const lines = before.split("\n");
+        // A newline-terminated file splits into a phantom empty last line; set it aside
+        const terminated = lines.length > 1 && lines[lines.length - 1] === "";
+        if (terminated) lines.pop();
         const at = Number.isFinite(afterLine)
           ? Math.max(0, Math.min(lines.length, Math.floor(afterLine)))
           : lines.length;
         const block = text.endsWith("\n") ? text : `${text}\n`;
         lines.splice(at, 0, ...block.slice(0, -1).split("\n"));
-        next = lines.join("\n");
+        next = lines.join("\n") + (terminated ? "\n" : "");
       } else {
         throw new NotesError(
           "INVALID_ARGUMENT",
@@ -1739,7 +1909,10 @@ export class Vault {
           const stamp = now();
           const copy = {
             id,
-            title: cleanTitle(`${original?.title ?? titles[file] ?? ""}${CONFLICT_COPY_SUFFIX}`, CONFLICT_COPY_SUFFIX),
+            title: cleanTitle(
+              `${String(original?.title ?? titles[file] ?? "").trim().slice(0, 120 - CONFLICT_COPY_SUFFIX.length)}${CONFLICT_COPY_SUFFIX}`,
+              CONFLICT_COPY_SUFFIX
+            ),
             createdAt: stamp,
             updatedAt: stamp,
           };
@@ -1843,7 +2016,7 @@ export class Vault {
     await atomicWrite(file, content);
     const entries = (await fs.readdir(dir)).sort().reverse();
     for (const old of entries.slice(this.historyLimit)) {
-      await fs.unlink(path.join(dir, old)).catch(() => {});
+      await fs.unlink(path.join(dir, old)).catch(() => {}); // catch-ok: at worst an old history entry remains
     }
   }
 
