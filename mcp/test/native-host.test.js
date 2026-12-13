@@ -146,7 +146,8 @@ test("native messaging host finishes a save before switching the vault", { timeo
   assert.deepEqual(host.replies.map((message) => message.id), [saveId, locationId]);
 
   // The save was written to the original location
-  const written = await fs.readFile(path.join(first, "docs", docId, `${tabId}.yaml`), "utf8");
+  // Folders and files are named after the document and tab titles
+  const written = await fs.readFile(path.join(first, "docs", "order", "tab.yaml"), "utf8");
   assert.ok(written.includes("xxxxxxxxxx"));
 
   // The new location has nothing
@@ -310,11 +311,18 @@ test("native messaging host saves, loads and watches the vault", { timeout: 3000
     baseDocIds: [docId],
   });
   assert.equal(resaved.ok, true);
+  assert.equal((await call("getNoteFileExtension")).data.extension, "yaml");
+  const stale = await call("setNoteFileExtension", { root: "", extension: "md" });
+  assert.equal(stale.error.code, "CONFLICT");
+  const extension = await call("setNoteFileExtension", { root: hello.data.root, extension: "md" });
+  assert.equal(extension.ok, true);
+  assert.equal(extension.data.extension, "md");
   await sleep(3000);
   assert.deepEqual(events, [], "the host echoed its own save as a change");
 
+  // Files switched to .md are watched for outside edits too
   await fs.writeFile(
-    path.join(vault, "docs", docId, `${tabId}.yaml`),
+    path.join(vault, "docs", "native", "tab.md"),
     "changed: true\n",
     "utf8"
   );
