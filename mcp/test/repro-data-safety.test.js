@@ -36,6 +36,14 @@ async function seed(vault, title, contents) {
   return created.data.document;
 }
 
+// The file a tab is saved in (folders and files are named after titles; see tabPath)
+async function noteFile(vault, docId, tabId) {
+  const index = await vault.readIndex();
+  const doc = index.documents.find((candidate) => candidate.id === docId);
+  const tab = doc?.tabs.find((candidate) => candidate.id === tabId) ?? { id: tabId, title: "" };
+  return vault.tabPath(doc, tab, index.fileNames, index.noteFileExtension);
+}
+
 // ---------- native host helpers ----------
 function startHost(t, env) {
   const child = spawn(HOST_COMMAND, HOST_ARGS, {
@@ -94,7 +102,8 @@ async function vaultSummary(root) {
     const index = JSON.parse(await fs.readFile(path.join(root, "index.json"), "utf8"));
     tabsInIndex = index.documents.flatMap((doc) => doc.tabs).length;
   } catch { /* no index */ }
-  const files = await fs.readdir(path.join(root, "docs", "doc-big")).catch(() => []);
+  // Folders are named after the document title ("big")
+  const files = await fs.readdir(path.join(root, "docs", "big")).catch(() => []);
   return { tabsInIndex, files: files.length, lock: await exists(path.join(root, ".lock")) };
 }
 
@@ -109,7 +118,7 @@ async function hostCloseScenario(t, how) {
   host.post("save", { state: bigState(TABS, 100000), baseHashes: {}, baseDocIds: [] });
   // Wait until the save is demonstrably running (its document folder appears), then close
   const deadline = Date.now() + 10000;
-  while (!(await exists(path.join(root, "docs", "doc-big"))) && Date.now() < deadline) await sleep(1);
+  while (!(await exists(path.join(root, "docs", "big"))) && Date.now() < deadline) await sleep(1);
   if (how === "end") host.child.stdin.end();
   else host.child.kill("SIGTERM");
   await host.exited;
@@ -319,7 +328,7 @@ test("F12 (documents current behavior): a listed tab with a missing file gets th
   const indexBefore = await fs.readFile(path.join(root, "index.json"), "utf8");
   await vault.deleteTab(second.id); // content goes to .trash
   await fs.writeFile(path.join(root, "index.json"), indexBefore); // index lists the tab again (e.g. a stale cloud copy)
-  const file = vault.tabPath(doc.id, second.id);
+  const file = await noteFile(vault, doc.id, second.id);
   assert.equal(await exists(file), false, "precondition: file missing");
   const loaded = (await vault.loadState()).data;
   const restored = loaded.state.documents[0].tabs.find((tab) => tab.id === second.id);
@@ -333,7 +342,7 @@ test("F13: a tab deleted in the editor is removed even when it had no base hash 
   t.after(cleanup);
   const doc = await seed(vault, "D", ["keep: 1\n", "gone: 1\n"]);
   const [keep, gone] = doc.tabs;
-  await fs.unlink(vault.tabPath(doc.id, gone.id));
+  await fs.unlink(await noteFile(vault, doc.id, gone.id));
   const loaded = (await vault.loadState()).data;
   assert.equal(gone.id in loaded.hashes, false, "precondition: no hash for the missing file");
   assert.ok(loaded.baseDocIds.includes(doc.id));
@@ -362,7 +371,7 @@ test("L2: a conflict copy of a tab with a 118-character title keeps the （競�
   const title = "あ".repeat(118);
   const created = await vault.createDocument({ title: "D", tabs: [{ title, content: "mac: 1\n" }] });
   const tab = created.data.document.tabs[0];
-  versions = { [vault.tabPath(created.data.document.id, tab.id)]: [{ id: "v1", content: "iphone: 1\n" }] };
+  versions = { [await noteFile(vault, created.data.document.id, tab.id)]: [{ id: "v1", content: "iphone: 1\n" }] };
   const tabs = (await vault.loadState()).data.state.documents[0].tabs;
   assert.equal(tabs.length, 2, "a conflict copy was made");
   assert.ok(tabs[1].title.endsWith("（競合コピー）"), `copy title length ${tabs[1].title.length}, ends with: ${tabs[1].title.slice(-4)}`);

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-import { asNotesError, NotesError } from "./errors.js";
+import { asNotesError, assert, NotesError } from "./errors.js";
 import { describeLocation, setLocation } from "./location.js";
 import { Vault } from "./vault.js";
 import { acknowledge, collectEntries, entryKey, sameEntries } from "./vault-signature.js";
@@ -297,6 +297,22 @@ async function handleMessage(message) {
       case "getLocation":
         respond(id, describeLocation(vault.root));
         return;
+
+      case "getNoteFileExtension":
+      case "setNoteFileExtension": {
+        const current = vault;
+        let extension;
+        if (op === "setNoteFileExtension") {
+          assert(message.root === current.root, "CONFLICT", "同期フォルダが切り替わりました。");
+          suppressUntil = Date.now() + 1200;
+          extension = await current.setNoteFileExtension(message.extension);
+          if (current === vault) await rememberOwnWrite();
+        } else {
+          extension = await current.getNoteFileExtension();
+        }
+        respond(id, { root: current.root, extension });
+        return;
+      }
 
       case "setLocation": {
         const info = await setLocation({
